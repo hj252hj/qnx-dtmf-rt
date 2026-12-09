@@ -1,0 +1,15 @@
+[RT] period=20000us cycles=3000
+  release latency us: mean=599.9 p95=798.1 p99=913.0 max=1500
+  deadline misses: 0
+  period error us: max+=1017.8 max-=-863.1 p99abs=394.4
+  exec time us: mean=90.3 p99=145.0 max=425
+  detection latency us: mean=20777.3 max=40730
+  DTMF accuracy: 200/200 = 100.0%
+
+[BASELINE] period=20000us cycles=3000
+  release latency us: mean=2221.4 p95=4874.0 p99=5925.0 max=10974
+  deadline misses: 0
+  period error us: max+=9953.3 max-=-9942.6 p99abs=5028.3
+  exec time us: mean=90.2 p99=131.0 max=434
+  detection latency us: mean=22436.7 max=43807
+  DTMF accuracy: 200/200 = 100.0%
