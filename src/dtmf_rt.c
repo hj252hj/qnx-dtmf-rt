@@ -362,7 +362,11 @@ int main(int argc, char **argv)
     int arc;
     if ((arc = pthread_attr_init(&attr)) != 0 ||
         (arc = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED)) != 0) {
-        fprintf(stderr, "pthread_attr setup failed: %s\n", strerror(arc)); return 1;
+        fprintf(stderr, "pthread_attr setup failed: %s\n", strerror(arc));
+        pthread_attr_destroy(&attr); g_running = 0;
+        for (int j = 0; j < load_started; j++) pthread_join(load_tids[j], NULL);
+        if (d.csv) fclose(d.csv);
+        return 1;
     }
     int want_policy = d.rt_mode ? SCHED_FIFO : SCHED_OTHER;
     int want_prio;
@@ -404,6 +408,9 @@ int main(int argc, char **argv)
 #endif
     if (rc != 0) {
         fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
+        pthread_attr_destroy(&attr); g_running = 0;
+        for (int j = 0; j < load_started; j++) pthread_join(load_tids[j], NULL);
+        if (d.csv) fclose(d.csv);
         return 1;
     }
     pthread_attr_destroy(&attr);

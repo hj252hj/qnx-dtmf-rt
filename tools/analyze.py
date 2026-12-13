@@ -185,6 +185,8 @@ def main():
     ap.add_argument("--period-ms", type=int, default=20)
     ap.add_argument("--out", default="results")
     args = ap.parse_args()
+    if args.period_ms != 20:
+        ap.error("--period-ms must be 20 (only supported period)")
 
     period_us = args.period_ms * 1000
     rt_rows, base_rows = load(args.rt_csv), load(args.baseline_csv)
