@@ -21,9 +21,6 @@ sleep 1
        --csv "$OUT/rt.csv"
 kill $TL_PID 2>/dev/null || true
 wait $TL_PID 2>/dev/null || true
-[ -s "$OUT/trace_baseline.kev" ] || { echo "trace_baseline.kev missing/empty" >&2; exit 1; }
-printf 'dur=%s load=%s period_ms=20\n' "$DUR" "$LOAD" > "$OUT/manifest.txt"
-touch "$OUT/COMPLETE"
 [ -s "$OUT/trace_rt.kev" ] || { echo "trace_rt.kev missing/empty" >&2; exit 1; }
 
 echo "=== BASELINE mode (SCHED_OTHER) ==="
@@ -34,5 +31,8 @@ sleep 1
        --csv "$OUT/baseline.csv"
 kill $TL_PID 2>/dev/null || true
 wait $TL_PID 2>/dev/null || true
+[ -s "$OUT/trace_baseline.kev" ] || { echo "trace_baseline.kev missing/empty" >&2; exit 1; }
+printf 'dur=%s load=%s period_ms=20\n' "$DUR" "$LOAD" > "$OUT/manifest.txt"
+touch "$OUT/COMPLETE"
 
 echo "logs in $OUT (rt.csv, baseline.csv, trace_rt.kev, trace_baseline.kev)"

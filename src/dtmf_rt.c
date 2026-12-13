@@ -100,7 +100,10 @@ typedef struct {
 static int64_t now_ns(void)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        perror("clock_gettime(CLOCK_MONOTONIC)");
+        exit(1); /* timestamps are the evidence; never fabricate them */
+    }
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
@@ -109,15 +112,14 @@ static void sleep_until_ns(int64_t target_ns)
     struct timespec ts;
     ts.tv_sec  = (time_t)(target_ns / 1000000000LL);
     ts.tv_nsec = (long)(target_ns % 1000000000LL);
-#ifdef __QNXNTO__
-    clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
-#else
-    /* Portable fallback: absolute nanosleep where available. */
     int rc;
     do {
         rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
-    } while (rc == EINTR);
-#endif
+    } while (rc == EINTR); /* absolute time: retry same target */
+    if (rc != 0) {
+        fprintf(stderr, "clock_nanosleep failed: %s\n", strerror(rc));
+        exit(1); /* a missed release must not pass as a valid cycle */
+    }
 }
 
 /* ---------------- Goertzel ---------------- */
@@ -309,16 +311,16 @@ int main(int argc, char **argv)
             else if (!strcmp(m, "baseline")) d.rt_mode = 0;
             else { fprintf(stderr, "mode must be rt or baseline\n"); return 1; }
         } else if (!strcmp(argv[i], "--period-ms") && i + 1 < argc) {
-            char *end; long v = strtol(argv[++i], &end, 10);
-            if (*end || v != 20) { fprintf(stderr, "only --period-ms 20 is supported (frame is 20 ms)\n"); return 1; }
+            const char *arg = argv[++i]; char *end; long v = strtol(arg, &end, 10);
+            if (end == arg || *end || v != 20) { fprintf(stderr, "only --period-ms 20 is supported (frame is 20 ms)\n"); return 1; }
             d.period_ms = (int)v;
         } else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) {
-            char *end; long v = strtol(argv[++i], &end, 10);
-            if (*end || v <= 0 || v > 3600) { fprintf(stderr, "seconds must be 1..3600\n"); return 1; }
+            const char *arg = argv[++i]; char *end; long v = strtol(arg, &end, 10);
+            if (end == arg || *end || v <= 0 || v > 3600) { fprintf(stderr, "seconds must be 1..3600\n"); return 1; }
             d.seconds = (int)v;
         } else if (!strcmp(argv[i], "--load") && i + 1 < argc) {
-            char *end; long v = strtol(argv[++i], &end, 10);
-            if (*end || v < 0 || v > 8) { fprintf(stderr, "load must be 0..8\n"); return 1; }
+            const char *arg = argv[++i]; char *end; long v = strtol(arg, &end, 10);
+            if (end == arg || *end || v < 0 || v > 8) { fprintf(stderr, "load must be 0..8\n"); return 1; }
             d.load_threads = (int)v;
         } else if (!strcmp(argv[i], "--csv") && i + 1 < argc) {
             csv_path = argv[++i];
@@ -362,6 +364,8 @@ int main(int argc, char **argv)
         (arc = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED)) != 0) {
         fprintf(stderr, "pthread_attr setup failed: %s\n", strerror(arc)); return 1;
     }
+    int want_policy = d.rt_mode ? SCHED_FIFO : SCHED_OTHER;
+    int want_prio;
     {
         struct sched_param sp; memset(&sp, 0, sizeof(sp));
         #ifdef __QNXNTO__
@@ -369,7 +373,8 @@ int main(int argc, char **argv)
 #else
         sp.sched_priority = d.rt_mode ? RT_PRIORITY : 0;  /* Linux SCHED_OTHER */
 #endif
-        int policy = d.rt_mode ? SCHED_FIFO : SCHED_OTHER;
+        want_prio = sp.sched_priority;
+        int policy = want_policy;
         if ((arc = pthread_attr_setschedpolicy(&attr, policy)) != 0 ||
             (arc = pthread_attr_setschedparam(&attr, &sp)) != 0) {
             fprintf(stderr, "sched attr policy=%d prio=%d failed: %s (no silent downgrade)\n",
@@ -385,6 +390,7 @@ int main(int argc, char **argv)
     }
 
     pthread_t det_tid;
+    int host_fallback = 0;
     int rc = pthread_create(&det_tid, &attr, detector_thread, &d);
 #ifndef __QNXNTO__
     if (rc == EPERM && d.rt_mode) {
@@ -392,6 +398,7 @@ int main(int argc, char **argv)
            On QNX this fallback does not exist; RT failure is fatal. */
         fprintf(stderr, "warning: SCHED_FIFO not permitted on host, "
                         "falling back to default scheduling (smoke test)\n");
+        host_fallback = 1;
         rc = pthread_create(&det_tid, NULL, detector_thread, &d);
     }
 #endif
@@ -400,6 +407,33 @@ int main(int argc, char **argv)
         return 1;
     }
     pthread_attr_destroy(&attr);
+    /* Read back what the detector thread actually got; the requested
+       policy/priority alone does not prove the RT configuration ran. */
+    {
+        int actual_policy; struct sched_param actual;
+        int grc = pthread_getschedparam(det_tid, &actual_policy, &actual);
+        if (grc != 0) {
+            fprintf(stderr, "pthread_getschedparam failed: %s\n", strerror(grc));
+            g_running = 0; pthread_join(det_tid, NULL);
+            for (int i = 0; i < load_started; i++) pthread_join(load_tids[i], NULL);
+            if (d.csv) fclose(d.csv);
+            return 1;
+        }
+        printf("detector_sched_actual policy=%d priority=%d (requested policy=%d priority=%d)\n",
+               actual_policy, actual.sched_priority, want_policy, want_prio);
+        fflush(stdout);
+        if (!host_fallback &&
+            (actual_policy != want_policy || actual.sched_priority != want_prio)) {
+            fprintf(stderr, "detector scheduling mismatch: got policy=%d prio=%d, "
+                            "wanted policy=%d prio=%d; results would not be %s\n",
+                    actual_policy, actual.sched_priority, want_policy, want_prio,
+                    d.rt_mode ? "RT" : "BASELINE");
+            g_running = 0; pthread_join(det_tid, NULL);
+            for (int i = 0; i < load_started; i++) pthread_join(load_tids[i], NULL);
+            if (d.csv) fclose(d.csv);
+            return 1;
+        }
+    }
     pthread_join(det_tid, NULL);
     for (int i = 0; i < load_started; i++) pthread_join(load_tids[i], NULL);
 
