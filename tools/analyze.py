@@ -42,7 +42,7 @@ def load(path):
     if not rows: sys.exit(f"{path}: no rows")
     for i, r in enumerate(rows):
         if r["cycle"] != i: sys.exit(f"{path}: cycle gap at row {i}")
-        if r["detected"] not in "123A456B789C*0#D-": sys.exit(f"{path}: bad detected {r['detected']}")
+        if r["detected"] not in set("123A456B789C*0#D-"): sys.exit(f"{path}: bad detected {r['detected']}")
         if i and r["release_ns"] <= rows[i-1]["release_ns"]: sys.exit(f"{path}: release not monotonic")
     return rows
 
@@ -62,7 +62,7 @@ def stats(name, rows, period_us):
     rel = [r["release_us"] for r in rows]
     exe = [r["exec_us"] for r in rows]
     misses = sum(1 for r in rows if r["end_ns"] > r["release_ns"] + period_us * 1000)  # completion deadline
-    start_late = sum(1 for v in rel if v > period_us)
+    start_late = sum(1 for r in rows if r["start_ns"] - r["release_ns"] > period_us * 1000)
     # Period error from actual start times: scheduled releases are exact
     # by construction (absolute periodic sleep), so start-to-start
     # deviation is the meaningful jitter measure.
