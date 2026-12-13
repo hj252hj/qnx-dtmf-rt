@@ -3,7 +3,7 @@
  *
  * A traceable periodic DSP task with measured scheduling jitter and
  * detection latency. Single process:
- *   - one periodic detector thread (10 ms or 20 ms period)
+ *   - one periodic detector thread (20 ms period; the only supported period)
  *   - each period: take one frame of pre-generated DTMF samples,
  *     run Goertzel on the 8 DTMF frequencies over a sliding window,
  *     decide the digit, record release/start/end timestamps
@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -60,7 +61,8 @@ static const char KEYPAD[4][4] = {
 
 /* ---------------- shared state ---------------- */
 
-static volatile int g_running = 1;
+static _Atomic int g_running = 1;
+static _Atomic int g_io_error = 0;
 
 typedef struct {
     int      cycle;
@@ -88,6 +90,7 @@ typedef struct {
     char     onset_digit;
     long     cycles;
     long     deadline_misses;
+    long     start_late;
     long     digits_correct;
     long     digits_total;
 } detector_t;
@@ -243,17 +246,20 @@ static void *detector_thread(void *arg)
             if (reported == expected) d->digits_correct++;
         }
 
-        if (s_n - r_n > period_ns) d->deadline_misses++;
+        if (e_n > r_n + period_ns) d->deadline_misses++; /* completion deadline */
+        if (s_n - r_n > period_ns) d->start_late++;
         d->cycles++;
 
         if (d->csv) {
-            fprintf(d->csv, "%d,%lld,%lld,%lld,%c,%c,%lld,%lld,%lld\n",
+            if (fprintf(d->csv, "%d,%lld,%lld,%lld,%c,%c,%lld,%lld,%lld\n",
                     cycle,
                     (long long)r_n, (long long)s_n, (long long)e_n,
                     reported, expected,
                     (long long)((s_n - r_n) / 1000),
                     (long long)((e_n - s_n) / 1000),
-                    (long long)(latency >= 0 ? latency / 1000 : -1));
+                    (long long)(latency >= 0 ? latency / 1000 : -1)) < 0) {
+                g_io_error = 1; g_running = 0;
+            }
         }
         if (reported != '-' || cycle % 50 == 0) {
             printf("cycle=%d detected=%c release_jitter_us=%lld "
@@ -278,7 +284,7 @@ static void *detector_thread(void *arg)
 static void usage(const char *prog)
 {
     fprintf(stderr,
-        "usage: %s --mode rt|baseline [--period-ms 10|20] [--seconds N]\n"
+        "usage: %s --mode rt|baseline [--period-ms 20] [--seconds N]\n"
         "          [--load N] [--csv FILE]\n", prog);
 }
 
@@ -295,35 +301,39 @@ int main(int argc, char **argv)
     d.onset_digit = '-';
     const char *csv_path = NULL;
 
+    int mode_seen = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--mode") && i + 1 < argc) {
-            d.rt_mode = !strcmp(argv[++i], "rt");
+            const char *m = argv[++i]; mode_seen = 1;
+            if (!strcmp(m, "rt")) d.rt_mode = 1;
+            else if (!strcmp(m, "baseline")) d.rt_mode = 0;
+            else { fprintf(stderr, "mode must be rt or baseline\n"); return 1; }
         } else if (!strcmp(argv[i], "--period-ms") && i + 1 < argc) {
-            d.period_ms = atoi(argv[++i]);
+            char *end; long v = strtol(argv[++i], &end, 10);
+            if (*end || v != 20) { fprintf(stderr, "only --period-ms 20 is supported (frame is 20 ms)\n"); return 1; }
+            d.period_ms = (int)v;
         } else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) {
-            d.seconds = atoi(argv[++i]);
+            char *end; long v = strtol(argv[++i], &end, 10);
+            if (*end || v <= 0 || v > 3600) { fprintf(stderr, "seconds must be 1..3600\n"); return 1; }
+            d.seconds = (int)v;
         } else if (!strcmp(argv[i], "--load") && i + 1 < argc) {
-            d.load_threads = atoi(argv[++i]);
+            char *end; long v = strtol(argv[++i], &end, 10);
+            if (*end || v < 0 || v > 8) { fprintf(stderr, "load must be 0..8\n"); return 1; }
+            d.load_threads = (int)v;
         } else if (!strcmp(argv[i], "--csv") && i + 1 < argc) {
             csv_path = argv[++i];
-        } else {
-            usage(argv[0]);
-            return 1;
-        }
+        } else { usage(argv[0]); return 1; }
     }
-    if (d.period_ms != 10 && d.period_ms != 20) {
-        fprintf(stderr, "period must be 10 or 20 ms\n");
-        return 1;
-    }
-    /* FRAME_SAMPLES is fixed at 20 ms; 10 ms period reuses half-frames
-       by advancing the stream every other cycle. Keep 20 ms default. */
+    if (!mode_seen) { usage(argv[0]); return 1; }
 
     if (csv_path) {
         d.csv = fopen(csv_path, "w");
         if (!d.csv) { perror("csv"); return 1; }
-        fprintf(d.csv,
+        if (fprintf(d.csv,
             "cycle,release_ns,start_ns,end_ns,detected,expected,"
-            "release_latency_us,exec_us,detection_latency_us\n");
+            "release_latency_us,exec_us,detection_latency_us\n") < 0) {
+            perror("csv header"); fclose(d.csv); return 1;
+        }
     }
 
     printf("mode=%s period_ms=%d seconds=%d load=%d\n",
@@ -332,24 +342,46 @@ int main(int argc, char **argv)
     fflush(stdout);
 
     pthread_t load_tids[8];
-    for (int i = 0; i < d.load_threads && i < 8; i++)
-        pthread_create(&load_tids[i], NULL, load_thread, NULL);
+    int load_started = 0;
+    for (int i = 0; i < d.load_threads; i++) {
+        int lrc = pthread_create(&load_tids[i], NULL, load_thread, NULL);
+        if (lrc != 0) {
+            fprintf(stderr, "load pthread_create %d failed: %s\n", i, strerror(lrc));
+            g_running = 0;
+            for (int j = 0; j < load_started; j++) pthread_join(load_tids[j], NULL);
+            if (d.csv) fclose(d.csv);
+            return 1;
+        }
+        load_started++;
+    }
+    printf("load_threads_started=%d\n", load_started); fflush(stdout);
 
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
-    if (d.rt_mode) {
-        struct sched_param sp;
-        memset(&sp, 0, sizeof(sp));
-        sp.sched_priority = RT_PRIORITY;
-        pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
-        pthread_attr_setschedparam(&attr, &sp);
-    } else {
-        struct sched_param sp;
-        memset(&sp, 0, sizeof(sp));
-        sp.sched_priority = 10;   /* QNX default priority; 0 is invalid */
-        pthread_attr_setschedpolicy(&attr, SCHED_OTHER);
-        pthread_attr_setschedparam(&attr, &sp);
+    int arc;
+    if ((arc = pthread_attr_init(&attr)) != 0 ||
+        (arc = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED)) != 0) {
+        fprintf(stderr, "pthread_attr setup failed: %s\n", strerror(arc)); return 1;
+    }
+    {
+        struct sched_param sp; memset(&sp, 0, sizeof(sp));
+        #ifdef __QNXNTO__
+        sp.sched_priority = d.rt_mode ? RT_PRIORITY : 10; /* QNX default */
+#else
+        sp.sched_priority = d.rt_mode ? RT_PRIORITY : 0;  /* Linux SCHED_OTHER */
+#endif
+        int policy = d.rt_mode ? SCHED_FIFO : SCHED_OTHER;
+        if ((arc = pthread_attr_setschedpolicy(&attr, policy)) != 0 ||
+            (arc = pthread_attr_setschedparam(&attr, &sp)) != 0) {
+            fprintf(stderr, "sched attr policy=%d prio=%d failed: %s (no silent downgrade)\n",
+                    policy, sp.sched_priority, strerror(arc));
+            pthread_attr_destroy(&attr); g_running = 0;
+            for (int j = 0; j < load_started; j++) pthread_join(load_tids[j], NULL);
+            if (d.csv) fclose(d.csv);
+            return 1;
+        }
+        printf("detector_sched policy=%s priority=%d\n",
+               d.rt_mode ? "SCHED_FIFO" : "SCHED_OTHER", sp.sched_priority);
+        fflush(stdout);
     }
 
     pthread_t det_tid;
@@ -367,12 +399,16 @@ int main(int argc, char **argv)
         fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
         return 1;
     }
+    pthread_attr_destroy(&attr);
     pthread_join(det_tid, NULL);
-    for (int i = 0; i < d.load_threads && i < 8; i++)
-        pthread_join(load_tids[i], NULL);
+    for (int i = 0; i < load_started; i++) pthread_join(load_tids[i], NULL);
 
-    if (d.csv) fclose(d.csv);
-    printf("done cycles=%ld deadline_misses=%ld digits=%ld/%ld\n",
-           d.cycles, d.deadline_misses, d.digits_correct, d.digits_total);
+    int close_rc = d.csv ? fclose(d.csv) : 0;
+    printf("done cycles=%ld deadline_misses=%ld start_late=%ld digits=%ld/%ld\n",
+           d.cycles, d.deadline_misses, d.start_late, d.digits_correct, d.digits_total);
+    if (g_io_error || close_rc != 0) {
+        fprintf(stderr, "CSV write/close failed; results are NOT valid\n");
+        return 1;
+    }
     return 0;
 }
