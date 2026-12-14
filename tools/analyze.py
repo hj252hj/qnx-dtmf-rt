@@ -16,34 +16,189 @@ import argparse
 import csv
 import math
 import os
+import re
 import statistics
 import sys
 
 
-EXPECTED_HEADER = ["cycle","release_ns","start_ns","end_ns","detected","expected","release_latency_us","exec_us","detection_latency_us"]
-def load(path):
+EXPECTED_HEADER = [
+    "cycle",
+    "release_ns",
+    "start_ns",
+    "end_ns",
+    "detected",
+    "expected",
+    "release_latency_us",
+    "exec_us",
+    "detection_latency_us",
+]
+VALID_DTMF = frozenset("123A456B789C*0#D-")
+# Fixed embedded input stream definition mirroring src/dtmf_rt.c and src/dtmf_samples.h
+DTMF_TONE_FRAMES = 10
+DTMF_GAP_FRAMES = 5
+DTMF_SEG_FRAMES = DTMF_TONE_FRAMES + DTMF_GAP_FRAMES
+DTMF_SEQUENCE = "123A567#90*"
+DTMF_SEQUENCE_LEN = len(DTMF_SEQUENCE)
+_INT_RE = re.compile(r"^-?[0-9]+\Z")
+
+
+def expected_digit_at(cycle):
+    seg = cycle // DTMF_SEG_FRAMES
+    pos = cycle % DTMF_SEG_FRAMES
+    if pos >= DTMF_TONE_FRAMES:
+        return "-"
+    return DTMF_SEQUENCE[seg % DTMF_SEQUENCE_LEN]
+
+
+def _parse_int(raw, field, path, line_no):
+    if raw is None or not _INT_RE.match(raw):
+        sys.exit(f"{path}:{line_no}: invalid integer for {field}: {raw!r}")
+    return int(raw)
+
+
+def _parse_dtmf_char(raw, field, path, line_no):
+    if raw is None or len(raw) != 1 or raw not in VALID_DTMF:
+        sys.exit(f"{path}:{line_no}: invalid {field} symbol: {raw!r}")
+    return raw
+
+
+def load(path, period_us=20000):
+    if period_us <= 0:
+        sys.exit(f"{path}: invalid period_us {period_us}")
+    period_ns = period_us * 1000
     rows = []
-    with open(path) as f:
-        reader = csv.DictReader(f)
-        if reader.fieldnames != EXPECTED_HEADER:
-            sys.exit(f"{path}: bad header {reader.fieldnames}")
-        for r in reader:
-            rows.append({
-                "cycle": int(r["cycle"]),
-                "release_ns": int(r["release_ns"]),
-                "start_ns": int(r["start_ns"]),
-                "end_ns": int(r["end_ns"]),
-                "detected": r["detected"],
-                "expected": r["expected"],
-                "release_us": int(r["release_latency_us"]),
-                "exec_us": int(r["exec_us"]),
-                "latency_us": int(r["detection_latency_us"]),
-            })
-    if not rows: sys.exit(f"{path}: no rows")
-    for i, r in enumerate(rows):
-        if r["cycle"] != i: sys.exit(f"{path}: cycle gap at row {i}")
-        if r["detected"] not in set("123A456B789C*0#D-"): sys.exit(f"{path}: bad detected {r['detected']}")
-        if i and r["release_ns"] <= rows[i-1]["release_ns"]: sys.exit(f"{path}: release not monotonic")
+    onset_digit = "-"
+    onset_release_ns = None
+    try:
+        f = open(path, encoding="utf-8", newline="")
+    except OSError as exc:
+        sys.exit(f"{path}: cannot open: {exc}")
+
+    try:
+        with f:
+            reader = csv.reader(f)
+            header = next(reader, None)
+            if header != EXPECTED_HEADER:
+                sys.exit(f"{path}: bad header {header}")
+
+            for line_no, raw in enumerate(reader, start=2):
+                if len(raw) != len(EXPECTED_HEADER):
+                    sys.exit(
+                        f"{path}:{line_no}: expected {len(EXPECTED_HEADER)} columns, "
+                        f"got {len(raw)}"
+                    )
+
+                cycle = _parse_int(raw[0], "cycle", path, line_no)
+                release_ns = _parse_int(raw[1], "release_ns", path, line_no)
+                start_ns = _parse_int(raw[2], "start_ns", path, line_no)
+                end_ns = _parse_int(raw[3], "end_ns", path, line_no)
+                detected = _parse_dtmf_char(raw[4], "detected", path, line_no)
+                expected = _parse_dtmf_char(raw[5], "expected", path, line_no)
+                csv_release_us = _parse_int(raw[6], "release_latency_us", path, line_no)
+                csv_exec_us = _parse_int(raw[7], "exec_us", path, line_no)
+                csv_latency_us = _parse_int(raw[8], "detection_latency_us", path, line_no)
+
+                row_idx = len(rows)
+                if cycle != row_idx:
+                    sys.exit(
+                        f"{path}:{line_no}: cycle mismatch (expected {row_idx}, got {cycle})"
+                    )
+
+                ref_expected = expected_digit_at(cycle)
+                if expected != ref_expected:
+                    sys.exit(
+                        f"{path}:{line_no}: expected symbol mismatch at cycle {cycle} "
+                        f"(csv={expected!r}, reference={ref_expected!r})"
+                    )
+
+                if release_ns < 0 or start_ns < 0 or end_ns < 0:
+                    sys.exit(f"{path}:{line_no}: negative timestamp")
+                if not (release_ns <= start_ns <= end_ns):
+                    sys.exit(
+                        f"{path}:{line_no}: timestamp order violation "
+                        f"(release_ns={release_ns}, start_ns={start_ns}, end_ns={end_ns})"
+                    )
+
+                if row_idx > 0:
+                    prev = rows[-1]
+                    if release_ns <= prev["release_ns"]:
+                        sys.exit(f"{path}:{line_no}: release_ns not strictly monotonic")
+                    if start_ns < prev["end_ns"]:
+                        sys.exit(
+                            f"{path}:{line_no}: cycle overlaps previous cycle "
+                            f"(start_ns={start_ns} < prev end_ns={prev['end_ns']})"
+                        )
+                    expected_next_release = prev["release_ns"] + period_ns
+                    if expected_next_release < prev["end_ns"]:
+                        expected_next_release = prev["end_ns"] + period_ns
+                    if release_ns != expected_next_release:
+                        sys.exit(
+                            f"{path}:{line_no}: release_ns {release_ns} violates "
+                            f"period schedule (expected {expected_next_release})"
+                        )
+
+                calc_release_us = (start_ns - release_ns) // 1000
+                if csv_release_us != calc_release_us:
+                    sys.exit(
+                        f"{path}:{line_no}: release_latency_us mismatch "
+                        f"(csv={csv_release_us}, recomputed={calc_release_us})"
+                    )
+
+                calc_exec_us = (end_ns - start_ns) // 1000
+                if csv_exec_us != calc_exec_us:
+                    sys.exit(
+                        f"{path}:{line_no}: exec_us mismatch "
+                        f"(csv={csv_exec_us}, recomputed={calc_exec_us})"
+                    )
+
+                # Mirror dtmf_rt.c tone onset tracking for detection_latency_us verification.
+                if expected != "-" and expected != onset_digit:
+                    onset_digit = expected
+                    onset_release_ns = release_ns
+                if expected == "-":
+                    onset_digit = "-"
+
+                if detected == "-":
+                    if csv_latency_us != -1:
+                        sys.exit(
+                            f"{path}:{line_no}: detected='-' requires "
+                            f"detection_latency_us=-1, got {csv_latency_us}"
+                        )
+                    calc_latency_us = -1
+                else:
+                    if csv_latency_us < 0:
+                        sys.exit(
+                            f"{path}:{line_no}: detected={detected!r} requires "
+                            f"non-negative detection_latency_us, got {csv_latency_us}"
+                        )
+                    if onset_release_ns is None:
+                        sys.exit(
+                            f"{path}:{line_no}: detected={detected!r} before any "
+                            f"expected tone onset"
+                        )
+                    calc_latency_us = (end_ns - onset_release_ns) // 1000
+                    if calc_latency_us < 0 or csv_latency_us != calc_latency_us:
+                        sys.exit(
+                            f"{path}:{line_no}: detection_latency_us mismatch "
+                            f"(csv={csv_latency_us}, recomputed={calc_latency_us})"
+                        )
+
+                rows.append({
+                    "cycle": cycle,
+                    "release_ns": release_ns,
+                    "start_ns": start_ns,
+                    "end_ns": end_ns,
+                    "detected": detected,
+                    "expected": expected,
+                    "release_us": calc_release_us,
+                    "exec_us": calc_exec_us,
+                    "latency_us": calc_latency_us,
+                })
+    except (OSError, UnicodeError, csv.Error) as exc:
+        sys.exit(f"{path}: malformed CSV: {exc}")
+
+    if not rows:
+        sys.exit(f"{path}: no rows")
     return rows
 
 
@@ -72,6 +227,30 @@ def stats(name, rows, period_us):
     lat = [r["latency_us"] for r in rows if r["latency_us"] >= 0]
     det = [r for r in rows if r["detected"] != "-"]
     correct = sum(1 for r in det if r["detected"] == r["expected"])
+
+    # Tone-segment accuracy: counts expected tone segments, correctly detected
+    # segments (recall), missed segments, and false alarms (wrong digit,
+    # detection during silence gap, or duplicate report within the same segment).
+    tone_segments = set()
+    detected_segments = set()
+    false_alarms = 0
+    for r in rows:
+        seg = r["cycle"] // DTMF_SEG_FRAMES
+        if r["expected"] != "-":
+            tone_segments.add(seg)
+        if r["detected"] != "-":
+            if r["expected"] != "-" and r["detected"] == r["expected"]:
+                if seg in detected_segments:
+                    false_alarms += 1
+                else:
+                    detected_segments.add(seg)
+            else:
+                false_alarms += 1
+    expected_tones = len(tone_segments)
+    correct_tones = len(detected_segments)
+    missed_tones = expected_tones - correct_tones
+    tone_recall = (100.0 * correct_tones / expected_tones) if expected_tones else float("nan")
+
     return {
         "name": name, "cycles": len(rows), "period_us": period_us,
         "rel_mean": statistics.mean(rel), "rel_p50": pct(rel, 0.50), "rel_p95": pct(rel, 0.95),
@@ -87,6 +266,11 @@ def stats(name, rows, period_us):
         "lat_max": max(lat) if lat else float("nan"),
         "digits": len(det), "correct": correct,
         "accuracy": (100.0 * correct / len(det)) if det else float("nan"),
+        "expected_tones": expected_tones,
+        "correct_tones": correct_tones,
+        "missed_tones": missed_tones,
+        "false_alarms": false_alarms,
+        "tone_recall": tone_recall,
         "rel": rel, "perr": perr, "rows": rows,
     }
 
@@ -101,7 +285,9 @@ def fmt(s):
         f"p99abs={s['perr_p99abs']:.1f}\n"
         f"  exec time us: mean={s['exec_mean']:.1f} p99={s['exec_p99']:.1f} max={s['exec_max']}\n"
         f"  output-end minus scheduled tone-onset us: mean={s['lat_mean']:.1f} steady_mean_excl_warmup={s['lat_steady_mean']:.1f} warmup_first={s['lat_warmup']} max={s['lat_max']}\n"
-        f"  DTMF accuracy: {s['correct']}/{s['digits']} = {s['accuracy']:.1f}%\n"
+        f"  DTMF accuracy (tone segments): {s['correct_tones']}/{s['expected_tones']} = {s['tone_recall']:.1f}% "
+        f"(expected_tones={s['expected_tones']} correct={s['correct_tones']} missed={s['missed_tones']} "
+        f"false_alarms={s['false_alarms']}; report_precision={s['correct']}/{s['digits']})\n"
     )
 
 
@@ -189,7 +375,8 @@ def main():
         ap.error("--period-ms must be 20 (only supported period)")
 
     period_us = args.period_ms * 1000
-    rt_rows, base_rows = load(args.rt_csv), load(args.baseline_csv)
+    rt_rows = load(args.rt_csv, period_us)
+    base_rows = load(args.baseline_csv, period_us)
     if len(rt_rows) != len(base_rows): sys.exit("RT/BASELINE row count mismatch")
     for a, b in zip(rt_rows, base_rows):
         if a["cycle"] != b["cycle"] or a["expected"] != b["expected"]:
@@ -199,7 +386,7 @@ def main():
     text = fmt(rt) + "\n" + fmt(base)
     print(text)
     os.makedirs(args.out, exist_ok=True)
-    with open(os.path.join(args.out, "summary.txt"), "w") as f:
+    with open(os.path.join(args.out, "summary.txt"), "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     figures(rt, base, args.out)
 

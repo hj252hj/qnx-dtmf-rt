@@ -1,15 +1,15 @@
 [RT] period=20000us cycles=3000
-  release latency us: mean=599.9 p50=592.0 p95=798.1 p99=913.0 max=1500
+  release latency us: mean=507.3 p50=496.0 p95=705.0 p99=834.0 max=1289
   completion deadline misses (end>release+period): 0  start_late: 0
-  period error us: max+=1017.8 max-=-863.1 p99abs=394.4
-  exec time us: mean=90.3 p99=145.0 max=425
-  output-end minus scheduled tone-onset us: mean=20777.3 steady_mean_excl_warmup=20677.0 warmup_first=40730 max=40730
-  DTMF accuracy: 200/200 = 100.0%
+  period error us: max+=782.2 max-=-796.3 p99abs=436.7
+  exec time us: mean=86.0 p99=138.0 max=425
+  output-end minus scheduled tone-onset us: mean=20685.2 steady_mean_excl_warmup=20585.7 warmup_first=40504 max=40504
+  DTMF accuracy (tone segments): 200/200 = 100.0% (expected_tones=200 correct=200 missed=0 false_alarms=0; report_precision=200/200)
 
 [BASELINE] period=20000us cycles=3000
-  release latency us: mean=2221.4 p50=1807.0 p95=4874.0 p99=5925.0 max=10974
+  release latency us: mean=2505.2 p50=2060.0 p95=5043.4 p99=6071.0 max=10908
   completion deadline misses (end>release+period): 0  start_late: 0
-  period error us: max+=9953.3 max-=-9942.6 p99abs=5028.3
-  exec time us: mean=90.2 p99=131.0 max=434
-  output-end minus scheduled tone-onset us: mean=22436.7 steady_mean_excl_warmup=22329.3 warmup_first=43807 max=43807
-  DTMF accuracy: 200/200 = 100.0%
+  period error us: max+=9035.2 max-=-9773.1 p99abs=5155.9
+  exec time us: mean=87.3 p99=150.0 max=505
+  output-end minus scheduled tone-onset us: mean=22766.8 steady_mean_excl_warmup=22674.8 warmup_first=41064 max=41064
+  DTMF accuracy (tone segments): 200/200 = 100.0% (expected_tones=200 correct=200 missed=0 false_alarms=0; report_precision=200/200)

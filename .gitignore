@@ -1,3 +1,14 @@
-dtmf_rt
+# Build artifacts
+/dtmf_rt
 *.o
+*.so
+
+# Python caches
 __pycache__/
+*.py[cod]
+
+# Internal review/assistant artifacts
+.claude/
+FIX-REPORT*.md
+*.tmp
+results-recheck-tmp/

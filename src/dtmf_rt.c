@@ -93,6 +93,7 @@ typedef struct {
     long     start_late;
     long     digits_correct;
     long     digits_total;
+    long     trace_event_failures;
 } detector_t;
 
 /* ---------------- time helpers ---------------- */
@@ -102,7 +103,8 @@ static int64_t now_ns(void)
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         perror("clock_gettime(CLOCK_MONOTONIC)");
-        exit(1); /* timestamps are the evidence; never fabricate them */
+        fflush(stderr);
+        _exit(1); /* timestamps are the evidence; never fabricate them */
     }
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
@@ -118,7 +120,8 @@ static void sleep_until_ns(int64_t target_ns)
     } while (rc == EINTR); /* absolute time: retry same target */
     if (rc != 0) {
         fprintf(stderr, "clock_nanosleep failed: %s\n", strerror(rc));
-        exit(1); /* a missed release must not pass as a valid cycle */
+        fflush(stderr);
+        _exit(1); /* a missed release must not pass as a valid cycle */
     }
 }
 
@@ -205,7 +208,12 @@ static void *detector_thread(void *arg)
         int64_t s_n = now_ns();
 
 #ifdef __QNXNTO__
-        TraceEvent(_NTO_TRACE_USERFIRST + 1, cycle, (int)(s_n - r_n) / 1000);
+        if (TraceEvent((int)_NTO_TRACE_INSERTSUSEREVENT,
+                       (unsigned)(_NTO_TRACE_USERFIRST + 1),
+                       (unsigned)cycle,
+                       (unsigned)((s_n - r_n) / 1000)) < 0) {
+            d->trace_event_failures++;
+        }
 #endif
 
         /* take one frame from the embedded stream */
@@ -281,6 +289,50 @@ static void *detector_thread(void *arg)
     return NULL;
 }
 
+/* ---------------- thread join helpers ---------------- */
+
+static int join_thread(pthread_t tid, const char *name, int index)
+{
+    int rc = pthread_join(tid, NULL);
+    if (rc != 0) {
+        if (index >= 0) {
+            fprintf(stderr, "pthread_join(%s %d) failed: %s\n",
+                    name, index, strerror(rc));
+        } else {
+            fprintf(stderr, "pthread_join(%s) failed: %s\n",
+                    name, strerror(rc));
+        }
+    }
+    return rc;
+}
+
+static int join_all_threads(const pthread_t *det_tid,
+                            int load_started, const pthread_t *load_tids,
+                            int stop_first)
+{
+    int join_failed = 0;
+
+    if (stop_first) {
+        g_running = 0;
+    }
+    if (det_tid != NULL) {
+        if (join_thread(*det_tid, "detector", -1) != 0) {
+            join_failed = 1;
+            /* Ensure load threads (and detector if still alive) are signaled to stop. */
+            g_running = 0;
+        }
+    } else {
+        /* No detector thread will clear g_running; stop load threads before joining. */
+        g_running = 0;
+    }
+    for (int i = 0; i < load_started; i++) {
+        if (join_thread(load_tids[i], "load", i) != 0) {
+            join_failed = 1;
+        }
+    }
+    return join_failed;
+}
+
 /* ---------------- main ---------------- */
 
 static void usage(const char *prog)
@@ -334,7 +386,9 @@ int main(int argc, char **argv)
         if (fprintf(d.csv,
             "cycle,release_ns,start_ns,end_ns,detected,expected,"
             "release_latency_us,exec_us,detection_latency_us\n") < 0) {
-            perror("csv header"); fclose(d.csv); return 1;
+            perror("csv header");
+            if (fclose(d.csv) != 0) perror("csv close");
+            return 1;
         }
     }
 
@@ -345,55 +399,68 @@ int main(int argc, char **argv)
 
     pthread_t load_tids[8];
     int load_started = 0;
+    pthread_attr_t attr;
+    int attr_initialized = 0;
+    pthread_t det_tid;
+    int det_started = 0;
+    int failed = 0;
+
     for (int i = 0; i < d.load_threads; i++) {
         int lrc = pthread_create(&load_tids[i], NULL, load_thread, NULL);
         if (lrc != 0) {
             fprintf(stderr, "load pthread_create %d failed: %s\n", i, strerror(lrc));
-            g_running = 0;
-            for (int j = 0; j < load_started; j++) pthread_join(load_tids[j], NULL);
-            if (d.csv) fclose(d.csv);
-            return 1;
+            failed = 1;
+            goto cleanup;
         }
         load_started++;
     }
     printf("load_threads_started=%d\n", load_started); fflush(stdout);
 
-    pthread_attr_t attr;
-    int arc;
-    if ((arc = pthread_attr_init(&attr)) != 0 ||
-        (arc = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED)) != 0) {
-        fprintf(stderr, "pthread_attr setup failed: %s\n", strerror(arc));
-        pthread_attr_destroy(&attr); g_running = 0;
-        for (int j = 0; j < load_started; j++) pthread_join(load_tids[j], NULL);
-        if (d.csv) fclose(d.csv);
-        return 1;
+    int arc = pthread_attr_init(&attr);
+    if (arc != 0) {
+        fprintf(stderr, "pthread_attr_init failed: %s\n", strerror(arc));
+        failed = 1;
+        goto cleanup;
     }
+    attr_initialized = 1;
+
+    arc = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+    if (arc != 0) {
+        fprintf(stderr, "pthread_attr_setinheritsched failed: %s\n", strerror(arc));
+        failed = 1;
+        goto cleanup;
+    }
+
     int want_policy = d.rt_mode ? SCHED_FIFO : SCHED_OTHER;
     int want_prio;
     {
         struct sched_param sp; memset(&sp, 0, sizeof(sp));
-        #ifdef __QNXNTO__
+#ifdef __QNXNTO__
         sp.sched_priority = d.rt_mode ? RT_PRIORITY : 10; /* QNX default */
 #else
         sp.sched_priority = d.rt_mode ? RT_PRIORITY : 0;  /* Linux SCHED_OTHER */
 #endif
         want_prio = sp.sched_priority;
         int policy = want_policy;
-        if ((arc = pthread_attr_setschedpolicy(&attr, policy)) != 0 ||
-            (arc = pthread_attr_setschedparam(&attr, &sp)) != 0) {
-            fprintf(stderr, "sched attr policy=%d prio=%d failed: %s (no silent downgrade)\n",
+        arc = pthread_attr_setschedpolicy(&attr, policy);
+        if (arc != 0) {
+            fprintf(stderr, "pthread_attr_setschedpolicy policy=%d failed: %s (no silent downgrade)\n",
+                    policy, strerror(arc));
+            failed = 1;
+            goto cleanup;
+        }
+        arc = pthread_attr_setschedparam(&attr, &sp);
+        if (arc != 0) {
+            fprintf(stderr, "pthread_attr_setschedparam policy=%d prio=%d failed: %s (no silent downgrade)\n",
                     policy, sp.sched_priority, strerror(arc));
-            pthread_attr_destroy(&attr); g_running = 0;
-            for (int j = 0; j < load_started; j++) pthread_join(load_tids[j], NULL);
-            if (d.csv) fclose(d.csv);
-            return 1;
+            failed = 1;
+            goto cleanup;
         }
         printf("detector_sched policy=%s priority=%d\n",
                d.rt_mode ? "SCHED_FIFO" : "SCHED_OTHER", sp.sched_priority);
         fflush(stdout);
     }
 
-    pthread_t det_tid;
     int host_fallback = 0;
     int rc = pthread_create(&det_tid, &attr, detector_thread, &d);
 #ifndef __QNXNTO__
@@ -408,12 +475,21 @@ int main(int argc, char **argv)
 #endif
     if (rc != 0) {
         fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
-        pthread_attr_destroy(&attr); g_running = 0;
-        for (int j = 0; j < load_started; j++) pthread_join(load_tids[j], NULL);
-        if (d.csv) fclose(d.csv);
-        return 1;
+        failed = 1;
+        goto cleanup;
     }
-    pthread_attr_destroy(&attr);
+    det_started = 1;
+
+    if (attr_initialized) {
+        int drc = pthread_attr_destroy(&attr);
+        attr_initialized = 0;
+        if (drc != 0) {
+            fprintf(stderr, "pthread_attr_destroy failed: %s\n", strerror(drc));
+            failed = 1;
+            goto cleanup;
+        }
+    }
+
     /* Read back what the detector thread actually got; the requested
        policy/priority alone does not prove the RT configuration ran. */
     {
@@ -421,10 +497,8 @@ int main(int argc, char **argv)
         int grc = pthread_getschedparam(det_tid, &actual_policy, &actual);
         if (grc != 0) {
             fprintf(stderr, "pthread_getschedparam failed: %s\n", strerror(grc));
-            g_running = 0; pthread_join(det_tid, NULL);
-            for (int i = 0; i < load_started; i++) pthread_join(load_tids[i], NULL);
-            if (d.csv) fclose(d.csv);
-            return 1;
+            failed = 1;
+            goto cleanup;
         }
         printf("detector_sched_actual policy=%d priority=%d (requested policy=%d priority=%d)\n",
                actual_policy, actual.sched_priority, want_policy, want_prio);
@@ -435,21 +509,54 @@ int main(int argc, char **argv)
                             "wanted policy=%d prio=%d; results would not be %s\n",
                     actual_policy, actual.sched_priority, want_policy, want_prio,
                     d.rt_mode ? "RT" : "BASELINE");
-            g_running = 0; pthread_join(det_tid, NULL);
-            for (int i = 0; i < load_started; i++) pthread_join(load_tids[i], NULL);
-            if (d.csv) fclose(d.csv);
-            return 1;
+            failed = 1;
+            goto cleanup;
         }
     }
-    pthread_join(det_tid, NULL);
-    for (int i = 0; i < load_started; i++) pthread_join(load_tids[i], NULL);
 
-    int close_rc = d.csv ? fclose(d.csv) : 0;
-    printf("done cycles=%ld deadline_misses=%ld start_late=%ld digits=%ld/%ld\n",
-           d.cycles, d.deadline_misses, d.start_late, d.digits_correct, d.digits_total);
+cleanup:
+    if (attr_initialized) {
+        int drc = pthread_attr_destroy(&attr);
+        attr_initialized = 0;
+        if (drc != 0) {
+            fprintf(stderr, "pthread_attr_destroy failed: %s\n", strerror(drc));
+            failed = 1;
+        }
+    }
+
+    int join_failed = join_all_threads(det_started ? &det_tid : NULL,
+                                       load_started, load_tids, failed);
+    if (join_failed) {
+        fprintf(stderr, "thread join failed; refusing to close CSV or report completion\n");
+        fflush(stderr);
+        _exit(1);
+    }
+
+    int close_rc = 0;
+    if (d.csv) {
+        close_rc = fclose(d.csv);
+        d.csv = NULL;
+        if (close_rc != 0) {
+            perror("csv close");
+        }
+    }
+
+    if (failed) {
+        return 1;
+    }
     if (g_io_error || close_rc != 0) {
         fprintf(stderr, "CSV write/close failed; results are NOT valid\n");
         return 1;
     }
+    if (d.trace_event_failures > 0) {
+        fprintf(stderr, "TraceEvent failed %ld times; trace evidence is NOT valid\n",
+                d.trace_event_failures);
+        return 1;
+    }
+
+    printf("done cycles=%ld deadline_misses=%ld start_late=%ld digits=%ld/%ld trace_event_failures=%ld\n",
+           d.cycles, d.deadline_misses, d.start_late, d.digits_correct, d.digits_total,
+           d.trace_event_failures);
+    fflush(stdout);
     return 0;
 }
